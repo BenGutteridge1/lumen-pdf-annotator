@@ -44,10 +44,27 @@ const PAGE_BUILD_BATCH = 64;
 const MAX_CONCURRENT_PAGE_MOUNTS = 1;
 const PAGE_UNMOUNT_DELAY_MS = 1_800;
 const SCROLL_IDLE_DELAY_MS = 140;
-const PAGE_PREVIEW_DELAY_MS = 90;
+const PAGE_PREVIEW_DELAY_MS = 40;
 const TEXT_LAYER_IDLE_DELAY_MS = 80;
-const PAGE_DETAIL_DELAY_MS = 480;
+const PAGE_DETAIL_DELAY_MS = 320;
 const SCROLL_PREVIEW_DPR = .65;
+// Pages within this margin of the viewport are rendered ahead of time, so a
+// steady scroll reaches pages that are already painted.
+// Mobile uses the same one-viewport margin: phone pages are small, and the
+// per-canvas pixel cap still bounds the zoomed-in worst case.
+const PAGE_PREFETCH_MARGIN = "100% 0px 100%";
+const MOBILE_PAGE_PREFETCH_MARGIN = "100% 0px 100%";
+// Below this speed (in viewport heights per second) a scroll is treated as
+// reading, and blank pages get their low-resolution preview while it is still
+// moving. Faster flings skip that work until scrolling slows or stops.
+const SCROLL_PREVIEW_MAX_VIEWPORTS_PER_SECOND = 4;
+const SCROLL_VELOCITY_SMOOTHING_MS = 100;
+// Recently read pages keep their finished canvas for a while after they leave
+// the prefetch margin, so scrolling back shows them instantly instead of
+// re-rendering. Budgets are in canvas pixels (4 bytes each): about 96 MB on
+// desktop and 32 MB on mobile, well inside WebKit's total canvas allowance.
+const PAGE_CANVAS_CACHE_PIXELS = 24_000_000;
+const MOBILE_PAGE_CANVAS_CACHE_PIXELS = 8_000_000;
 const CURRENT_PAGE_VIEWPORT_FRACTION = .12;
 const CURRENT_PAGE_MIN_OFFSET = 72;
 const CURRENT_PAGE_MAX_OFFSET = 160;
@@ -108,6 +125,14 @@ interface PageState {
   searchTextRuns?: SearchTextRun[];
   quoteTextRuns?: QuoteDomRun[];
   quoteRangeVersion?: QuoteRangeVersion;
+}
+
+interface CachedPageCanvas {
+  canvas: HTMLCanvasElement;
+  zoom: number;
+  pixelRatio: number;
+  detail: boolean;
+  pixels: number;
 }
 
 interface PendingSelection {
@@ -301,6 +326,9 @@ export class LumenPdfView extends FileView {
   private readonly mountedPages = new Set<PageState>();
   private readonly pendingPageMounts: PageState[] = [];
   private readonly queuedPageMounts = new Set<PageState>();
+  private readonly wantedPages = new Set<PageState>();
+  private readonly pageCanvasCache = new Map<number, CachedPageCanvas>();
+  private pageCanvasCachePixels = 0;
   private activePageMounts = 0;
   private zoom = 1.25;
   private desktopZoom: DesktopPdfZoom | null = null;
@@ -335,6 +363,10 @@ export class LumenPdfView extends FileView {
   private lastScrollTop = 0;
   private scrollDirection: -1 | 1 = 1;
   private isScrolling = false;
+  private fastScrolling = false;
+  private scrollVelocity = 0;
+  private lastScrollEventAt = 0;
+  private instantJumpPending = false;
   private pageNotePlacement = false;
   private pageNoteButton: HTMLButtonElement | null = null;
   private readonly pageTextCache = new Map<number, SearchPageData>();
@@ -1297,11 +1329,13 @@ export class LumenPdfView extends FileView {
         if (!state) continue;
         if (entry.isIntersecting) {
           state.wanted = true;
+          this.wantedPages.add(state);
           state.visibleRatio = entry.intersectionRatio;
           if (state.unmountTimer) window.clearTimeout(state.unmountTimer);
           this.schedulePageMount(state);
         } else {
           state.wanted = false;
+          this.wantedPages.delete(state);
           state.visibleRatio = 0;
           this.cancelPendingTextLayer(state);
           if (state.rendering) this.cancelPageRender(state);
@@ -1311,7 +1345,7 @@ export class LumenPdfView extends FileView {
         }
       }
       this.pumpPageMounts();
-    }, { root: this.scrollEl, rootMargin: this.mobileRuntime ? "180px 0px 180px" : "360px 0px 360px", threshold: [0.01, 0.5] });
+    }, { root: this.scrollEl, rootMargin: this.mobileRuntime ? MOBILE_PAGE_PREFETCH_MARGIN : PAGE_PREFETCH_MARGIN, threshold: [0.01, 0.5] });
 
     const pageBatchSize = this.mobileRuntime ? MOBILE_PAGE_BUILD_BATCH : PAGE_BUILD_BATCH;
     let fragment = createFragment();
@@ -1384,6 +1418,7 @@ export class LumenPdfView extends FileView {
   }
 
   private schedulePageMount(state: PageState): void {
+    if (!state.canvasReady && !state.rendering) this.restoreCachedCanvas(state);
     if (state.rendering || this.queuedPageMounts.has(state) || !this.pageNeedsCanvasWork(state)) {
       if (!this.isScrolling && state.canvasReady) this.scheduleTextLayer(state);
       return;
@@ -1394,12 +1429,17 @@ export class LumenPdfView extends FileView {
   }
 
   private pageNeedsCanvasWork(state: PageState): boolean {
-    if (this.mobileSuspended || this.desktopZoomPreview !== null || this.isScrolling || performance.now() < this.pagePreviewReadyAt) return false;
+    if (this.mobileSuspended || this.desktopZoomPreview !== null) return false;
+    // While a reading-pace scroll is moving, blank pages may receive their
+    // low-resolution preview; sharper detail still waits for scrolling to stop.
+    if (this.isScrolling) return !this.fastScrolling && !state.canvasReady;
+    if (performance.now() < this.pagePreviewReadyAt) return false;
     return !state.canvasReady
       || (!this.isScrolling && performance.now() >= this.pageDetailReadyAt && !state.canvasDetailReady);
   }
 
   private pumpPageMounts(): void {
+    let viewportRect: DOMRect | null = null;
     while (this.activePageMounts < MAX_CONCURRENT_PAGE_MOUNTS && this.pendingPageMounts.length) {
       let bestIndex = -1;
       let bestPriority = Number.POSITIVE_INFINITY;
@@ -1408,7 +1448,12 @@ export class LumenPdfView extends FileView {
         if (!candidate.wanted || candidate.rendering || !this.pageNeedsCanvasWork(candidate)) continue;
         const delta = candidate.pageNumber - this.currentPage;
         const behind = (this.scrollDirection > 0 && delta < 0) || (this.scrollDirection < 0 && delta > 0);
-        const priority = Math.abs(delta) * 10 + (behind ? 4 : 0) - candidate.visibleRatio * 20;
+        // Prefetched pages share the observer's ratio with visible ones, so
+        // check the real viewport to keep on-screen pages first in line.
+        viewportRect ??= this.scrollEl.getBoundingClientRect();
+        const rect = candidate.shell.getBoundingClientRect();
+        const offscreen = rect.bottom <= viewportRect.top || rect.top >= viewportRect.bottom;
+        const priority = Math.abs(delta) * 10 + (behind ? 4 : 0) + (offscreen ? 40 : 0) - candidate.visibleRatio * 20;
         if (priority < bestPriority) {
           bestPriority = priority;
           bestIndex = index;
@@ -1436,6 +1481,7 @@ export class LumenPdfView extends FileView {
 
   private async mountPage(state: PageState, force = false): Promise<void> {
     if (!this.pdfDocument || this.mobileSuspended || this.desktopZoomPreview !== null || state.rendering || (!force && !state.wanted)) return;
+    if (!state.canvasReady) this.restoreCachedCanvas(state, force);
     if (!force && !this.pageNeedsCanvasWork(state)) {
       if (!this.isScrolling) this.scheduleTextLayer(state);
       return;
@@ -1662,6 +1708,7 @@ export class LumenPdfView extends FileView {
     state.textGeneration++;
     state.markGeneration++;
     if (state.markFrame) window.cancelAnimationFrame(state.markFrame);
+    if (state.canvasReady) this.cachePageCanvas(state);
     this.releasePageLayers(state);
     state.markHitGrid = undefined;
     state.markWideHits = undefined;
@@ -1671,6 +1718,79 @@ export class LumenPdfView extends FileView {
     state.textReady = false;
     state.renderedPixelRatio = 0;
     this.mountedPages.delete(state);
+  }
+
+  private cachePageCanvas(state: PageState): void {
+    const budget = this.mobileRuntime ? MOBILE_PAGE_CANVAS_CACHE_PIXELS : PAGE_CANVAS_CACHE_PIXELS;
+    const canvas = state.canvasHost?.querySelector("canvas");
+    if (!canvas) return;
+    const pixels = canvas.width * canvas.height;
+    if (pixels <= 1 || pixels > budget) return;
+    // Detach it before the page layers are released, which zeroes every
+    // canvas still inside the page.
+    canvas.remove();
+    this.dropCachedCanvas(state.pageNumber);
+    this.pageCanvasCache.set(state.pageNumber, {
+      canvas,
+      zoom: this.zoom,
+      pixelRatio: state.renderedPixelRatio,
+      detail: state.canvasDetailReady,
+      pixels,
+    });
+    this.pageCanvasCachePixels += pixels;
+    // Map order is insertion order, so the first entries are the least recent.
+    for (const pageNumber of this.pageCanvasCache.keys()) {
+      if (this.pageCanvasCachePixels <= budget) break;
+      this.dropCachedCanvas(pageNumber);
+    }
+  }
+
+  private dropCachedCanvas(pageNumber: number): void {
+    const entry = this.pageCanvasCache.get(pageNumber);
+    if (!entry) return;
+    this.pageCanvasCache.delete(pageNumber);
+    this.pageCanvasCachePixels -= entry.pixels;
+    entry.canvas.width = 0;
+    entry.canvas.height = 0;
+  }
+
+  private clearPageCanvasCache(): void {
+    for (const pageNumber of Array.from(this.pageCanvasCache.keys())) this.dropCachedCanvas(pageNumber);
+    this.pageCanvasCachePixels = 0;
+  }
+
+  /** Put a recently unmounted page's finished canvas back without re-rendering it. */
+  private restoreCachedCanvas(state: PageState, force = false): boolean {
+    const entry = this.pageCanvasCache.get(state.pageNumber);
+    if (!entry || state.canvasReady || state.rendering) return false;
+    if (entry.zoom !== this.zoom) {
+      this.dropCachedCanvas(state.pageNumber);
+      return false;
+    }
+    const document = this.pdfDocument;
+    if (!document || this.mobileSuspended || this.desktopZoomPreview !== null || (!force && !state.wanted)) return false;
+    this.pageCanvasCache.delete(state.pageNumber);
+    this.pageCanvasCachePixels -= entry.pixels;
+    if (state.unmountTimer) window.clearTimeout(state.unmountTimer);
+    state.mounted = true;
+    this.mountedPages.add(state);
+    this.ensurePageLayers(state);
+    state.canvasHost?.replaceChildren(entry.canvas);
+    state.canvasReady = true;
+    state.canvasDetailReady = entry.detail;
+    state.renderedPixelRatio = entry.pixelRatio;
+    this.renderSearchMarks(state.pageNumber);
+    this.renderMarks(state.pageNumber);
+    if (!state.page) {
+      // PDF.js keeps page proxies, so this resolves quickly. The text layer
+      // and later detail renders need it.
+      void document.getPage(state.pageNumber).then(page => {
+        if (document !== this.pdfDocument || !state.mounted || state.page) return;
+        state.page = page;
+        if (!this.isScrolling && state.wanted) this.scheduleTextLayer(state);
+      }, () => { /* the page renders normally on its next mount */ });
+    }
+    return true;
   }
 
   private beginDesktopZoom(): void {
@@ -1801,6 +1921,7 @@ export class LumenPdfView extends FileView {
     this.zoomLabel.textContent = `${Math.round(this.zoom * 100)}%`;
     this.restoreZoomAnchor(anchor);
     if (anchor) this.updateCurrentPage();
+    this.clearPageCanvasCache();
     for (const state of Array.from(this.mountedPages)) {
       this.cancelPageRender(state);
       this.cancelPendingTextLayer(state);
@@ -2051,6 +2172,7 @@ export class LumenPdfView extends FileView {
         this.cancelPageRender(state);
         this.cancelPendingTextLayer(state);
       }
+      this.clearPageCanvasCache();
       if (this.bundle) void Promise.all([this.bundle.repository.flushJournal(), this.bundle.flushAnnotationColour()]).catch(error => {
         console.error("Lumen could not flush annotations while the mobile app was backgrounded", error);
       });
@@ -2141,29 +2263,62 @@ export class LumenPdfView extends FileView {
   }
 
   private handleScrollActivity(): void {
+    const now = performance.now();
+    const nextScrollTop = this.scrollEl.scrollTop;
+    if (this.instantJumpPending && !this.isScrolling) {
+      // An instant programmatic jump (restoring the reading position) is one
+      // move rather than a gesture, so its destination renders straight away.
+      this.instantJumpPending = false;
+      this.lastScrollTop = nextScrollTop;
+      this.lastScrollEventAt = now;
+      return;
+    }
     window.clearTimeout(this.pagePreviewTimer);
     this.pagePreviewTimer = 0;
     this.pagePreviewReadyAt = Number.POSITIVE_INFINITY;
     window.clearTimeout(this.pageDetailTimer);
     this.pageDetailTimer = 0;
     this.pageDetailReadyAt = Number.POSITIVE_INFINITY;
-    const nextScrollTop = this.scrollEl.scrollTop;
+    const elapsed = now - this.lastScrollEventAt;
+    const distance = Math.abs(nextScrollTop - this.lastScrollTop);
+    if (!this.isScrolling) this.scrollVelocity = 0;
+    const instantVelocity = distance * 1000 / clamp(elapsed, 16, 250);
+    this.scrollVelocity += (instantVelocity - this.scrollVelocity) * (1 - Math.exp(-Math.max(1, elapsed) / SCROLL_VELOCITY_SMOOTHING_MS));
+    this.lastScrollEventAt = now;
     if (nextScrollTop !== this.lastScrollTop) this.scrollDirection = nextScrollTop > this.lastScrollTop ? 1 : -1;
     this.lastScrollTop = nextScrollTop;
+    const previewSpeedLimit = SCROLL_PREVIEW_MAX_VIEWPORTS_PER_SECOND * Math.max(1, this.scrollEl.clientHeight);
+    const wasFast = this.fastScrolling;
+    this.fastScrolling = this.scrollVelocity > previewSpeedLimit || instantVelocity > previewSpeedLimit * 2;
     if (!this.isScrolling) {
       this.isScrolling = true;
       for (const state of this.mountedPages) {
         this.cancelPendingTextLayer(state);
-        if (state.rendering) this.cancelPageRender(state);
+        // A first paint already under way is still worth finishing at reading
+        // pace; detail upgrades wait until scrolling stops.
+        if (state.rendering && (this.fastScrolling || state.canvasReady)) this.cancelPageRender(state);
       }
+      if (!this.fastScrolling) this.queueScrollPreviews();
+    } else if (this.fastScrolling && !wasFast) {
+      for (const state of this.mountedPages) if (state.rendering) this.cancelPageRender(state);
+    } else if (!this.fastScrolling && wasFast) {
+      this.queueScrollPreviews();
     }
     window.clearTimeout(this.scrollIdleTimer);
     this.scrollIdleTimer = window.setTimeout(() => this.finishScrollActivity(), SCROLL_IDLE_DELAY_MS);
   }
 
+  private queueScrollPreviews(): void {
+    for (const state of this.wantedPages) {
+      if (!state.canvasReady && !state.rendering) this.schedulePageMount(state);
+    }
+  }
+
   private finishScrollActivity(): void {
     this.scrollIdleTimer = 0;
     this.isScrolling = false;
+    this.fastScrolling = false;
+    this.scrollVelocity = 0;
     this.pagePreviewReadyAt = performance.now() + PAGE_PREVIEW_DELAY_MS;
     this.pageDetailReadyAt = performance.now() + PAGE_DETAIL_DELAY_MS;
     this.updateCurrentPage();
@@ -2213,6 +2368,13 @@ export class LumenPdfView extends FileView {
       ? clearance
       : Math.max(clearance, Math.min(160, this.scrollEl.clientHeight * .2)) - clamp(yRatio, 0, 1) * shellRect.height;
     const targetTop = this.scrollEl.scrollTop + shellRect.top - rootRect.top - offset;
+    if (behavior === "instant" && !this.isScrolling) {
+      this.instantJumpPending = true;
+      // The jump's scroll event runs before the next frame's callbacks. If the
+      // position did not change there is no event, so never let the flag
+      // swallow a later user scroll.
+      window.requestAnimationFrame(() => { this.instantJumpPending = false; });
+    }
     this.scrollEl.scrollTo({ top: Math.max(0, targetTop), behavior });
   }
 
@@ -4127,6 +4289,9 @@ export class LumenPdfView extends FileView {
     this.mobilePanelHeight = 0;
     this.pageDetailReadyAt = 0;
     this.isScrolling = false;
+    this.fastScrolling = false;
+    this.scrollVelocity = 0;
+    this.instantJumpPending = false;
     this.mobileSuspended = false;
     for (const state of this.pages.values()) {
       state.wanted = false;
@@ -4147,6 +4312,8 @@ export class LumenPdfView extends FileView {
     }
     this.pages.clear();
     this.mountedPages.clear();
+    this.wantedPages.clear();
+    this.clearPageCanvasCache();
     this.pageNotePlacement = false;
     this.pageNoteButton = null;
     this.outlineButton = null;

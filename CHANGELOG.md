@@ -2,6 +2,13 @@
 
 All notable changes to Lumen PDF Annotator are documented here.
 
+## 1.0.37 — 2026-12-14
+
+- Keep pages painted while scrolling at reading pace. Blank pages now receive their quick preview during the scroll instead of after it stops, on desktop and mobile; fast flings still skip that work until they slow down.
+- Prefetch one screen above and below the visible pages, so a steady scroll reaches pages that are already drawn.
+- Show recently read pages again instantly when scrolling back. Finished page canvases are kept within a fixed memory budget (about 96 MB on desktop, 32 MB on mobile), cleared on zoom changes and when the mobile app moves to the background.
+- Render a restored reading position at full detail as soon as the PDF opens, draw on-screen pages before prefetched ones, and sharpen pages sooner after scrolling stops. Rendered pages, annotations, themes and text selection are unchanged.
+
 ## 1.0.36 — 2026-11-09
 
 - Use Obsidian's element helper when creating the editable annotation page-number input.
