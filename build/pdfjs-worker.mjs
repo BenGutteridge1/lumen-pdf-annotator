@@ -43,6 +43,41 @@ export function lumenFontTextRecoveries(mapping, names, toUnicode, hasGlyph, get
   return recovered;
 }
 
+/** Record a pushed text fragment's horizontal glyph extent (text-space units), or NaN for an inserted space. */
+export function lumenGlyphMark(chunk, start, end) {
+  (chunk.lumenGlyphX ||= []).push(start, end);
+}
+
+/**
+ * Per-character extents as fractions of the item's advance, in output string
+ * order. Text, widths and offsets are unchanged; the main thread only uses the
+ * extents to fit its invisible selection layer onto the painted glyphs. Any
+ * mismatch (vertical, RTL/bidi reordering, normalisation drift) omits them.
+ */
+export function lumenGlyphExtents(chunk, output, normalize) {
+  const marks = chunk.lumenGlyphX;
+  const parts = chunk.str;
+  const width = chunk.width;
+  if (!marks || chunk.vertical || output.dir !== "ltr" || marks.length !== parts.length * 2
+    || !(width > 0) || !Number.isFinite(width) || output.str.length > 65536) return undefined;
+  const extents = new Float32Array(output.str.length * 2);
+  let text = "";
+  for (let index = 0; index < parts.length; index++) {
+    const part = normalize ? normalize(parts[index]) : parts[index];
+    const start = marks[index * 2];
+    const end = marks[index * 2 + 1];
+    const measured = Number.isFinite(start) && Number.isFinite(end);
+    for (let character = 0; character < part.length; character++) {
+      const offset = text.length + character;
+      if (offset >= output.str.length) return undefined;
+      extents[offset * 2] = measured ? (start + (end - start) * character / part.length) / width : NaN;
+      extents[offset * 2 + 1] = measured ? (start + (end - start) * (character + 1) / part.length) / width : NaN;
+    }
+    text += part;
+  }
+  return text === output.str ? extents : undefined;
+}
+
 function replaceExactlyOnce(source, before, after, label) {
   if (source.split(before).length !== 2) {
     throw new Error(`PDF.js ${PDFJS_VERSION}: unexpected ${label} layout; review the worker patch before updating PDF.js`);
@@ -87,15 +122,24 @@ export function patchPdfWorker(source, version) {
   source = replaceExactlyOnce(source, '        const glyphUnicode = glyph.unicode;',
     '        const glyphUnicode = glyph.lumenUnicode || glyph.unicode;\n        if (glyph.lumenUnicode) textChunk.lumenTextRepaired = true;', 'text-only extraction');
   source = replaceExactlyOnce(source, '        hasEOL: textChunk.hasEOL\n',
-    '        hasEOL: textChunk.hasEOL,\n        ...(textChunk.lumenTextRepaired ? { lumenTextRepaired: true } : {})\n', 'text item metadata');
+    '        hasEOL: textChunk.hasEOL,\n        ...(textChunk.lumenTextRepaired ? { lumenTextRepaired: true } : {}),\n        ...lumenGlyphItemFields(textChunk, bidiResult, disableNormalization ? null : normalizeUnicode)\n', 'text item metadata');
+  // Glyph extents for the selection layer: every str push gets a matching mark.
+  source = replaceExactlyOnce(source,
+    '        if (saveLastChar(glyphUnicode)) {\n          textChunk.str.push(" ");\n        }\n        textChunk.str.push(glyphUnicode);\n',
+    '        if (saveLastChar(glyphUnicode)) {\n          textChunk.str.push(" ");\n          lumenGlyphMark(textChunk, NaN, NaN);\n        }\n        textChunk.str.push(glyphUnicode);\n        lumenGlyphMark(textChunk, font.vertical ? NaN : textChunk.width - scaledDim, font.vertical ? NaN : textChunk.width);\n', 'glyph text push');
+  source = replaceExactlyOnce(source,
+    '        if (textContentItem.initialized) {\n          resetLastChars();\n          textContentItem.str.push(" ");\n        }\n',
+    '        if (textContentItem.initialized) {\n          resetLastChars();\n          textContentItem.str.push(" ");\n          lumenGlyphMark(textContentItem, NaN, NaN);\n        }\n', 'in-flow space push');
   source = replaceExactlyOnce(source, '      textContentItem.str.length = 0;\n',
-    '      textContentItem.str.length = 0;\n      textContentItem.lumenTextRepaired = false;\n', 'text item reset');
+    '      textContentItem.str.length = 0;\n      textContentItem.lumenTextRepaired = false;\n      textContentItem.lumenGlyphX = null;\n', 'text item reset');
   source = replaceExactlyOnce(source,
     'function isEvalSupported() {\n  try {\n    new Function("");\n    return true;\n  } catch {\n    return false;\n  }\n}',
     'function isEvalSupported() {\n  return false;\n}', 'eval probe');
   source = replaceExactlyOnce(source,
     '    if (isEvalSupported && FeatureTest.isEvalSupported) {\n      const compiled = new PostScriptCompiler().compile(code, domain, range);\n      if (compiled) {\n        return new Function("src", "srcOffset", "dest", "destOffset", compiled);\n      }\n    }', '', 'PostScript compiler');
-  source = portablePromises(`${lumenFontTextRecoveries.toString()}\n${source}`, 'PDF.js worker');
+  const helpers = [lumenFontTextRecoveries, lumenGlyphMark, lumenGlyphExtents].map(helper => helper.toString()).join("\n");
+  const itemFields = "function lumenGlyphItemFields(chunk, output, normalize) { const lumenGlyphX = lumenGlyphExtents(chunk, output, normalize); return lumenGlyphX ? { lumenGlyphX } : {}; }";
+  source = portablePromises(`${helpers}\n${itemFields}\n${source}`, 'PDF.js worker');
   if (source.includes("new Function") || /\beval\s*\(/.test(source)) throw new Error("Runtime code generation remains in PDF.js worker");
   return source;
 }

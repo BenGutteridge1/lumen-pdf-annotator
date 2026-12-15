@@ -2,6 +2,12 @@
 
 All notable changes to Lumen PDF Annotator are documented here.
 
+## 1.0.38 — 2026-12-15
+
+- Decide what to draw while scrolling from how long each page actually takes to render, instead of fixed delays. Typical pages are drawn at full detail during the scroll itself, so fast flings no longer leave blank pages and pages are sharp as soon as scrolling stops; very expensive pages still fall back to quick previews. Works the same on desktop and mobile.
+- Align selectable text with the printed words. The bundled PDF worker now reports where each glyph is drawn, and each word of the invisible text layer is fitted to it, so selections, new highlights and search marks start and end on the visible letters at every zoom. Selected text, saved quotes and existing annotations are unchanged.
+- Keep extension order for older highlights. Highlights saved without text positions, or previously extended by the position fallback, now recover them from their own marks when the recovered text exactly matches the saved quote, so text added before a highlight is placed before it even on multi-column pages. Otherwise the existing behaviour is used.
+
 ## 1.0.37 — 2026-12-14
 
 - Keep pages painted while scrolling at reading pace. Blank pages now receive their quick preview during the scroll instead of after it stops, on desktop and mobile; fast flings still skip that work until they slow down.

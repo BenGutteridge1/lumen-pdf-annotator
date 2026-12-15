@@ -130,6 +130,15 @@ test('real worker extracts a synthetic embedded font without changing rendering 
     assert.ok(baseline.text.includes('\u0000'));
     assert.equal(candidate.text, 'Afiflffiff\u0000Z');
     assert.equal(candidate.items.some(item => item.lumenTextRepaired), true);
+    // Glyph extents ride along without changing text: one ordered pair per character.
+    const measured = candidate.items.find(item => item.lumenGlyphX);
+    assert.ok(measured);
+    const values = Object.values(measured.lumenGlyphX);
+    assert.equal(values.length, measured.str.length * 2);
+    for (let index = 0; index < values.length; index += 2) {
+      assert.ok(values[index] >= 0 && values[index + 1] <= 1.0001 && values[index + 1] >= values[index]);
+      if (index) assert.ok(values[index] >= values[index - 2]);
+    }
     assert.equal(candidate.operators, baseline.operators);
     assert.deepEqual(candidate.fonts, baseline.fonts);
   } finally { fs.rmSync(directory, { recursive: true, force: true }); }

@@ -3,9 +3,10 @@ import type { PDFDocumentProxy, PDFPageProxy, PDFWorker, RenderTask, TextContent
 import type { TextLayer } from "pdfjs-dist/types/src/display/text_layer";
 import { annotationMarkdownLink } from "./links";
 import { AnnotationIndex, AnnotationQuoteRange, MARK_COLORS, MarkStyle, newAnnotation, newPageNote, normalizePageLabel, NormalizedRect, PdfAnnotation } from "./model";
-import { buildQuoteTextRuns, extendAnnotationQuote, normalizeQuoteText, quoteAnchorFields, quoteFromPageRanges, quoteRangesForSlices, quoteRangeVersionForItems, QuoteRangeVersion, QuoteRunSlice, QuoteTextRun } from "./annotation-text";
+import { buildQuoteTextRuns, extendAnnotationQuote, normalizeQuoteRanges, normalizeQuoteText, quoteAnchorFields, quoteFromPageRanges, quoteRangesForSlices, quoteRangeVersionForItems, QuoteRangeVersion, QuoteRunSlice, QuoteTextRun } from "./annotation-text";
 import { annotationTarget, comparableFileName, QuoteAnnotationRecord, quoteAnnotations } from "./legacy";
 import { loadPdf } from "./pdf-runtime";
+import { fitLetterSpacing, textFitSegments, textNodeSlices } from "./text-fit";
 import { displayPageNumber } from "./page-labels";
 import { DesktopPdfZoom } from "./desktop-zoom";
 import { MobilePdfZoom } from "./mobile-zoom";
@@ -43,10 +44,14 @@ const MARK_HIT_GRID_SIZE = 32;
 const PAGE_BUILD_BATCH = 64;
 const MAX_CONCURRENT_PAGE_MOUNTS = 1;
 const PAGE_UNMOUNT_DELAY_MS = 1_800;
-const SCROLL_IDLE_DELAY_MS = 140;
-const PAGE_PREVIEW_DELAY_MS = 40;
+const SCROLL_IDLE_DELAY_MS = 100;
+/** Font size used to measure substitute-font widths when fitting the selection layer. */
+const TEXT_FIT_MEASURE_PX = 100;
 const TEXT_LAYER_IDLE_DELAY_MS = 80;
+// Only documents whose full-detail renders are measured as expensive wait this
+// long after scrolling stops before sharpening; cheap pages sharpen at once.
 const PAGE_DETAIL_DELAY_MS = 320;
+const PAGE_GAP_PX = 18;
 const SCROLL_PREVIEW_DPR = .65;
 // Pages within this margin of the viewport are rendered ahead of time, so a
 // steady scroll reaches pages that are already painted.
@@ -54,10 +59,22 @@ const SCROLL_PREVIEW_DPR = .65;
 // per-canvas pixel cap still bounds the zoomed-in worst case.
 const PAGE_PREFETCH_MARGIN = "100% 0px 100%";
 const MOBILE_PAGE_PREFETCH_MARGIN = "100% 0px 100%";
-// Below this speed (in viewport heights per second) a scroll is treated as
-// reading, and blank pages get their low-resolution preview while it is still
-// moving. Faster flings skip that work until scrolling slows or stops.
-const SCROLL_PREVIEW_MAX_VIEWPORTS_PER_SECOND = 4;
+// Rendering is scheduled by measured cost rather than fixed delays. While a
+// scroll moves, pages keep rendering as long as pages-arriving-per-second
+// times the measured render time stays within these shares of wall time.
+// Previews are drawn within the larger share, full detail within the smaller.
+// Beyond the larger share (fast flings, or slow documents) rendering waits.
+const SCROLL_RENDER_BUDGET = .5;
+const SCROLL_DETAIL_BUDGET = .25;
+const MOBILE_SCROLL_RENDER_BUDGET = .35;
+const MOBILE_SCROLL_DETAIL_BUDGET = .18;
+// Full-detail renders at or under this cost sharpen with no post-scroll delay.
+const CHEAP_DETAIL_RENDER_MS = 34;
+// Conservative estimates until the document's own renders have been timed.
+const INITIAL_PREVIEW_RENDER_MS = 45;
+const INITIAL_DETAIL_RENDER_MS = 70;
+const RENDER_COST_SMOOTHING = .3;
+const RENDER_SLICE_YIELD_MS = 8;
 const SCROLL_VELOCITY_SMOOTHING_MS = 100;
 // Recently read pages keep their finished canvas for a while after they leave
 // the prefetch margin, so scrolling back shows them instantly instead of
@@ -364,6 +381,9 @@ export class LumenPdfView extends FileView {
   private scrollDirection: -1 | 1 = 1;
   private isScrolling = false;
   private fastScrolling = false;
+  private previewRenderMs = INITIAL_PREVIEW_RENDER_MS;
+  private textFitContext: CanvasRenderingContext2D | null = null;
+  private detailRenderMs = INITIAL_DETAIL_RENDER_MS;
   private scrollVelocity = 0;
   private lastScrollEventAt = 0;
   private instantJumpPending = false;
@@ -1432,7 +1452,10 @@ export class LumenPdfView extends FileView {
     if (this.mobileSuspended || this.desktopZoomPreview !== null) return false;
     // While a reading-pace scroll is moving, blank pages may receive their
     // low-resolution preview; sharper detail still waits for scrolling to stop.
-    if (this.isScrolling) return !this.fastScrolling && !state.canvasReady;
+    if (this.isScrolling) {
+      if (this.fastScrolling) return false;
+      return !state.canvasReady || (!state.canvasDetailReady && this.detailAffordableWhileScrolling());
+    }
     if (performance.now() < this.pagePreviewReadyAt) return false;
     return !state.canvasReady
       || (!this.isScrolling && performance.now() >= this.pageDetailReadyAt && !state.canvasDetailReady);
@@ -1503,7 +1526,9 @@ export class LumenPdfView extends FileView {
       if (!force && !this.pageNeedsCanvasWork(state)) return;
       const cssViewport = page.getViewport({ scale: this.zoom });
       this.sizePage(state, cssViewport.width / this.zoom, cssViewport.height / this.zoom);
-      const fullDetail = force || (!this.isScrolling && performance.now() >= this.pageDetailReadyAt);
+      const fullDetail = force || (this.isScrolling
+        ? !this.fastScrolling && this.detailAffordableWhileScrolling()
+        : performance.now() >= this.pageDetailReadyAt);
       const deviceDpr = Math.max(1, window.devicePixelRatio || 1);
       const requestedDpr = fullDetail ? deviceDpr : Math.min(deviceDpr, SCROLL_PREVIEW_DPR);
       const desiredPixels = cssViewport.width * cssViewport.height * requestedDpr * requestedDpr;
@@ -1531,21 +1556,31 @@ export class LumenPdfView extends FileView {
       let renderTask: RenderTask | undefined;
       let rendered = false;
       try {
+        const renderStarted = performance.now();
         const task = page.render({ canvasContext: context, viewport: renderViewport });
         renderTask = task;
         state.renderTask = task;
+        // PDF.js asks before starting and between its ~15 ms drawing slices.
+        // Yield a frame only after this render has actually held the main
+        // thread; light pages then finish without waiting a frame to start,
+        // while long renders are still split across frames.
+        let sliceStarted = performance.now();
         task.onContinue = (resume: () => void) => {
           if (!state.mounted || generation !== state.renderGeneration || (!force && !state.wanted)) {
             task.cancel();
             return;
           }
-          window.requestAnimationFrame(() => {
+          const proceed = () => {
+            sliceStarted = performance.now();
             if (state.mounted && generation === state.renderGeneration && (force || state.wanted)) resume();
             else task.cancel();
-          });
+          };
+          if (performance.now() - sliceStarted < RENDER_SLICE_YIELD_MS) void Promise.resolve().then(proceed);
+          else window.requestAnimationFrame(proceed);
         };
         await task.promise;
         rendered = true;
+        this.recordRenderCost(fullDetail, performance.now() - renderStarted);
       } catch (error) {
         if (errorName(error) !== "RenderingCancelledException") throw error;
       } finally {
@@ -1625,6 +1660,7 @@ export class LumenPdfView extends FileView {
       try {
         await textLayer.render();
         if (!this.isScrolling && state.wanted && state.mounted && generation === state.textGeneration) {
+          this.fitTextLayerToGlyphs(textLayer, textContent.items.filter(isPdfTextItem));
           state.searchTextRuns = this.buildSearchTextRuns(textLayer);
           state.quoteTextRuns = buildQuoteTextRuns(textContent.items.filter(isPdfTextItem))
             .map((run, index) => ({ ...run, element: textLayer.textDivs[index] }))
@@ -1661,6 +1697,53 @@ export class LumenPdfView extends FileView {
     state.quoteTextRuns = undefined;
     state.quoteRangeVersion = undefined;
     state.textHost?.empty();
+  }
+
+  /**
+   * Align each word of the invisible selection layer with the painted glyphs
+   * (see text-fit.ts). Only geometry changes: every span keeps its exact text,
+   * so quotes, offsets, search runs and highlight extension are unaffected.
+   */
+  private fitTextLayerToGlyphs(textLayer: TextLayer, items: TextItem[]): void {
+    const divs = textLayer.textDivs;
+    const count = Math.min(divs.length, items.length);
+    if (!count) return;
+    const context = this.textFitContext ??= createEl("canvas").getContext("2d");
+    if (!context) return;
+    let font = "";
+    for (let index = 0; index < count; index++) {
+      const item = items[index] as TextItem & { lumenGlyphX?: ArrayLike<number> };
+      const div = divs[index];
+      const node = div?.firstChild;
+      if (!item.lumenGlyphX || !div?.isConnected || !node || node.nodeType !== 3 || div.childNodes.length !== 1
+        || node.textContent !== item.str || !div.style.transform.includes("scaleX")) continue;
+      const segments = textFitSegments(item.str, item.lumenGlyphX);
+      if (!segments) continue;
+      const family = div.style.fontFamily;
+      if (!family) continue;
+      const nextFont = `${TEXT_FIT_MEASURE_PX}px ${family}`;
+      if (nextFont !== font) context.font = font = nextFont;
+      const total = context.measureText(item.str).width;
+      if (!(total > 0)) continue;
+      const doc = div.ownerDocument;
+      const fragment = doc.createDocumentFragment();
+      let fitted = false;
+      for (const segment of segments) {
+        const text = item.str.slice(segment.start, segment.end);
+        const spacing = fitLetterSpacing(context.measureText(text).width, (segment.to - segment.from) * total, text.length, TEXT_FIT_MEASURE_PX);
+        if (Math.abs(spacing) < .002 || Math.abs(spacing) > 2) {
+          fragment.append(text);
+          continue;
+        }
+        const span = doc.createElement("span");
+        span.className = "lumen-text-fit";
+        span.style.letterSpacing = `${spacing.toFixed(4)}em`;
+        span.textContent = text;
+        fragment.append(span);
+        fitted = true;
+      }
+      if (fitted) div.replaceChildren(fragment);
+    }
   }
 
   private buildSearchTextRuns(textLayer: TextLayer): SearchTextRun[] {
@@ -2181,9 +2264,10 @@ export class LumenPdfView extends FileView {
     this.mobileSuspended = false;
     this.updateMobileViewportMetrics();
     this.pagePreviewReadyAt = 0;
-    this.pageDetailReadyAt = performance.now() + PAGE_DETAIL_DELAY_MS;
+    const detailDelay = this.postScrollDetailDelay();
+    this.pageDetailReadyAt = performance.now() + detailDelay;
     window.clearTimeout(this.pageDetailTimer);
-    this.pageDetailTimer = window.setTimeout(() => this.finishPageDetails(), PAGE_DETAIL_DELAY_MS);
+    this.pageDetailTimer = window.setTimeout(() => this.finishPageDetails(), detailDelay);
     for (const state of this.pages.values()) if (state.wanted) this.schedulePageMount(state);
     this.pumpPageMounts();
     if (this.searchPanel?.classList.contains("is-open") && this.searchInput.value.trim().length >= 2) {
@@ -2287,16 +2371,25 @@ export class LumenPdfView extends FileView {
     this.lastScrollEventAt = now;
     if (nextScrollTop !== this.lastScrollTop) this.scrollDirection = nextScrollTop > this.lastScrollTop ? 1 : -1;
     this.lastScrollTop = nextScrollTop;
-    const previewSpeedLimit = SCROLL_PREVIEW_MAX_VIEWPORTS_PER_SECOND * Math.max(1, this.scrollEl.clientHeight);
+    const renderBudget = this.mobileRuntime ? MOBILE_SCROLL_RENDER_BUDGET : SCROLL_RENDER_BUDGET;
+    // A preview is never costlier than full detail, so the detail estimate
+    // also bounds it before many previews have been timed.
+    const previewSeconds = Math.min(this.previewRenderMs, this.detailRenderMs) / 1000;
     const wasFast = this.fastScrolling;
-    this.fastScrolling = this.scrollVelocity > previewSpeedLimit || instantVelocity > previewSpeedLimit * 2;
+    // A single huge jump (scrollbar drag, programmatic move) spikes the
+    // instantaneous rate and waits for the landing instead of rendering pages
+    // it passes over.
+    this.fastScrolling = this.scrollPageRate() * previewSeconds > renderBudget
+      || this.scrollPageRate(instantVelocity) * previewSeconds > renderBudget * 2;
     if (!this.isScrolling) {
       this.isScrolling = true;
       for (const state of this.mountedPages) {
         this.cancelPendingTextLayer(state);
         // A first paint already under way is still worth finishing at reading
         // pace; detail upgrades wait until scrolling stops.
-        if (state.rendering && (this.fastScrolling || state.canvasReady)) this.cancelPageRender(state);
+        if (state.rendering && (this.fastScrolling || (state.canvasReady && !this.detailAffordableWhileScrolling()))) {
+          this.cancelPageRender(state);
+        }
       }
       if (!this.fastScrolling) this.queueScrollPreviews();
     } else if (this.fastScrolling && !wasFast) {
@@ -2310,8 +2403,28 @@ export class LumenPdfView extends FileView {
 
   private queueScrollPreviews(): void {
     for (const state of this.wantedPages) {
-      if (!state.canvasReady && !state.rendering) this.schedulePageMount(state);
+      if (!state.rendering && this.pageNeedsCanvasWork(state)) this.schedulePageMount(state);
     }
+  }
+
+  private recordRenderCost(detail: boolean, elapsed: number): void {
+    if (!Number.isFinite(elapsed) || elapsed <= 0) return;
+    if (detail) this.detailRenderMs += (elapsed - this.detailRenderMs) * RENDER_COST_SMOOTHING;
+    else this.previewRenderMs += (elapsed - this.previewRenderMs) * RENDER_COST_SMOOTHING;
+  }
+
+  /** Pages per second currently passing through the viewport. */
+  private scrollPageRate(velocity = this.scrollVelocity): number {
+    return velocity / Math.max(1, this.baselineHeight * this.zoom + PAGE_GAP_PX);
+  }
+
+  private detailAffordableWhileScrolling(): boolean {
+    const budget = this.mobileRuntime ? MOBILE_SCROLL_DETAIL_BUDGET : SCROLL_DETAIL_BUDGET;
+    return this.scrollPageRate() * this.detailRenderMs / 1000 <= budget;
+  }
+
+  private postScrollDetailDelay(): number {
+    return this.detailRenderMs <= CHEAP_DETAIL_RENDER_MS ? 0 : PAGE_DETAIL_DELAY_MS;
   }
 
   private finishScrollActivity(): void {
@@ -2319,11 +2432,16 @@ export class LumenPdfView extends FileView {
     this.isScrolling = false;
     this.fastScrolling = false;
     this.scrollVelocity = 0;
-    this.pagePreviewReadyAt = performance.now() + PAGE_PREVIEW_DELAY_MS;
-    this.pageDetailReadyAt = performance.now() + PAGE_DETAIL_DELAY_MS;
+    const detailDelay = this.postScrollDetailDelay();
+    this.pagePreviewReadyAt = 0;
+    this.pageDetailReadyAt = performance.now() + detailDelay;
     this.updateCurrentPage();
-    this.pagePreviewTimer = window.setTimeout(() => this.finishPagePreviews(), PAGE_PREVIEW_DELAY_MS);
-    this.pageDetailTimer = window.setTimeout(() => this.finishPageDetails(), PAGE_DETAIL_DELAY_MS);
+    if (detailDelay) {
+      this.finishPagePreviews();
+      this.pageDetailTimer = window.setTimeout(() => this.finishPageDetails(), detailDelay);
+    } else {
+      this.finishPageDetails();
+    }
   }
 
   private finishPagePreviews(): void {
@@ -2843,7 +2961,12 @@ export class LumenPdfView extends FileView {
     const groupId = this.extensionGroupId;
     const template = this.index.get(groupId) ?? members[0];
     const now = Date.now();
-    const merged = extendAnnotationQuote(members, template.quote, selection.quote, selection.pages, selection.quoteRanges, selection.quoteRangeVersions);
+    // Marks saved without text anchors (older versions, or one extended by
+    // the geometry fallback) regain them from their own rectangles when the
+    // recovered text is exactly the saved quote, so they extend in page-text
+    // order too. Otherwise the existing geometry fallback is used unchanged.
+    const anchoredMembers = this.anchorMembersFromGeometry(members, template.quote) ?? members;
+    const merged = extendAnnotationQuote(anchoredMembers, template.quote, selection.quote, selection.pages, selection.quoteRanges, selection.quoteRangeVersions);
     const byPage = new Map<number, PdfAnnotation>();
     for (const member of members) if (!byPage.has(member.page)) byPage.set(member.page, member);
     const updated = new Map<string, PdfAnnotation>();
@@ -2882,6 +3005,80 @@ export class LumenPdfView extends FileView {
     for (const page of pages) this.renderMarks(page);
     this.refreshInspector();
     new Notice(`Annotation extended across ${pages.size} page${pages.size === 1 ? "" : "s"}.`);
+  }
+
+  private anchorMembersFromGeometry(members: readonly PdfAnnotation[], quote: string): PdfAnnotation[] | null {
+    if (members.every(member => normalizeQuoteRanges(member.quoteRangeVersion === 2 ? member.repairedQuoteRanges : member.quoteRanges))) return null;
+    const rectsByPage = new Map<number, NormalizedRect[]>();
+    for (const member of members) rectsByPage.set(member.page, [...rectsByPage.get(member.page) ?? [], ...member.rects]);
+    const rangesByPage = new Map<number, AnnotationQuoteRange[]>();
+    const versions = new Map<number, QuoteRangeVersion>();
+    for (const [page, rects] of rectsByPage) {
+      const state = this.pages.get(page);
+      const ranges = state ? this.quoteRangesForGeometry(state, rects) : null;
+      if (!state || !ranges?.length) return null;
+      rangesByPage.set(page, ranges);
+      versions.set(page, state.quoteRangeVersion ?? 1);
+    }
+    const expected = normalizeQuoteText(quote);
+    if (!expected || quoteFromPageRanges(rangesByPage) !== expected) return null;
+    return members.map(member => ({ ...member, ...quoteAnchorFields(rangesByPage.get(member.page), versions.get(member.page)) }));
+  }
+
+  /** Text-layer characters whose centres fall inside a saved mark, as page-text ranges. */
+  private quoteRangesForGeometry(state: PageState, rects: readonly NormalizedRect[]): AnnotationQuoteRange[] | null {
+    const runs = state.quoteTextRuns;
+    const stage = state.stage;
+    if (!state.textReady || !runs?.length || !stage || !rects.length) return null;
+    const stageRect = stage.getBoundingClientRect();
+    if (!(stageRect.width > 0) || !(stageRect.height > 0)) return null;
+    const normalized = (rect: DOMRect) => ({
+      left: (rect.left - stageRect.left) / stageRect.width,
+      right: (rect.right - stageRect.left) / stageRect.width,
+      top: (rect.top - stageRect.top) / stageRect.height,
+      bottom: (rect.bottom - stageRect.top) / stageRect.height,
+    });
+    const doc = stage.ownerDocument;
+    const range = doc.createRange();
+    const slices: QuoteRunSlice[] = [];
+    for (let index = 0; index < runs.length; index++) {
+      const run = runs[index];
+      if (!run.text) continue;
+      const box = normalized(run.element.getBoundingClientRect());
+      if (!rects.some(mark => box.left < mark.x + mark.width && box.right > mark.x && box.top < mark.y + mark.height && box.bottom > mark.y)) continue;
+      // true/false for glyphs; null for whitespace, resolved by its neighbours.
+      const members: Array<boolean | null> = [];
+      for (const slice of textNodeSlices(run.element, 0, run.text.length)) {
+        for (let offset = slice.start; offset < slice.end; offset++) {
+          if (/\s/.test(slice.node.data[offset])) {
+            members.push(null);
+            continue;
+          }
+          range.setStart(slice.node, offset);
+          range.setEnd(slice.node, offset + 1);
+          const glyph = normalized(range.getBoundingClientRect());
+          const x = (glyph.left + glyph.right) / 2;
+          const y = (glyph.top + glyph.bottom) / 2;
+          members.push(glyph.right > glyph.left && rects.some(mark => x >= mark.x && x <= mark.x + mark.width && y >= mark.y && y <= mark.y + mark.height));
+        }
+      }
+      if (members.length !== run.text.length) return null;
+      let start = -1;
+      for (let offset = 0; offset <= members.length; offset++) {
+        let inside = offset < members.length ? members[offset] : false;
+        if (inside === null) {
+          let next = offset + 1;
+          while (next < members.length && members[next] === null) next++;
+          inside = start >= 0 && next < members.length && members[next] === true;
+        }
+        if (inside && start < 0) start = offset;
+        else if (!inside && start >= 0) {
+          slices.push({ index, start, end: offset });
+          start = -1;
+        }
+      }
+    }
+    return slices.length ? quoteRangesForSlices(runs, slices) : null;
   }
 
   private mergeAnnotationRects(existing: NormalizedRect[], added: NormalizedRect[]): NormalizedRect[] {
@@ -3914,15 +4111,21 @@ export class LumenPdfView extends FileView {
       if (overlapStart - coveredUntil > 1) return null;
       const localStart = overlapStart - run.start;
       const localEnd = overlapEnd - run.start;
-      const node = run.element.firstChild;
-      if (!(node instanceof Text) || run.element.childNodes.length !== 1 || localEnd <= localStart) return null;
+      if (localEnd <= localStart) return null;
       const rawStart = run.charStarts[localStart];
       const rawEnd = run.charEnds[localEnd - 1];
-      if (rawStart === undefined || rawEnd === undefined || rawEnd <= rawStart || rawEnd > node.length) return null;
-      const range = (this.mobileRuntime ? this.containerEl.ownerDocument : document).createRange();
-      range.setStart(node, rawStart);
-      range.setEnd(node, rawEnd);
-      for (const clientRect of Array.from(range.getClientRects())) {
+      if (rawStart === undefined || rawEnd === undefined || rawEnd <= rawStart || rawEnd > (run.element.textContent?.length ?? 0)) return null;
+      // Fitted runs hold one text node per word; measure each node's own part
+      // so wrapper boxes are never counted alongside their text.
+      const clientRects: DOMRect[] = [];
+      for (const slice of textNodeSlices(run.element, rawStart, rawEnd)) {
+        const range = (this.mobileRuntime ? this.containerEl.ownerDocument : document).createRange();
+        range.setStart(slice.node, slice.start);
+        range.setEnd(slice.node, slice.end);
+        clientRects.push(...Array.from(range.getClientRects()));
+      }
+      if (!clientRects.length) return null;
+      for (const clientRect of clientRects) {
         const left = Math.max(clientRect.left, stageRect.left);
         const right = Math.min(clientRect.right, stageRect.right);
         const top = Math.max(clientRect.top, stageRect.top);
@@ -4292,6 +4495,8 @@ export class LumenPdfView extends FileView {
     this.fastScrolling = false;
     this.scrollVelocity = 0;
     this.instantJumpPending = false;
+    this.previewRenderMs = INITIAL_PREVIEW_RENDER_MS;
+    this.detailRenderMs = INITIAL_DETAIL_RENDER_MS;
     this.mobileSuspended = false;
     for (const state of this.pages.values()) {
       state.wanted = false;

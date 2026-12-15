@@ -162,6 +162,11 @@
   color: transparent;
   cursor: text;
 }
+/* Word wrappers that fit the invisible text to the painted glyphs stay inline. */
+.lumen-text-layer span.lumen-text-fit {
+  position: static;
+  transform: none;
+}
 .lumen-text-layer ::selection {
   background: color-mix(in srgb, var(--interactive-accent) 35%, transparent);
 }
