@@ -1725,24 +1725,20 @@ export class LumenPdfView extends FileView {
       if (nextFont !== font) context.font = font = nextFont;
       const total = context.measureText(item.str).width;
       if (!(total > 0)) continue;
-      const doc = div.ownerDocument;
-      const fragment = doc.createDocumentFragment();
-      let fitted = false;
-      for (const segment of segments) {
+      const pieces = segments.map(segment => {
         const text = item.str.slice(segment.start, segment.end);
         const spacing = fitLetterSpacing(context.measureText(text).width, (segment.to - segment.from) * total, text.length, TEXT_FIT_MEASURE_PX);
-        if (Math.abs(spacing) < .002 || Math.abs(spacing) > 2) {
-          fragment.append(text);
+        return { text, spacing: Math.abs(spacing) < .002 || Math.abs(spacing) > 2 ? 0 : spacing };
+      });
+      if (!pieces.some(piece => piece.spacing)) continue;
+      div.empty();
+      for (const { text, spacing } of pieces) {
+        if (!spacing) {
+          div.append(text);
           continue;
         }
-        const span = doc.createElement("span");
-        span.className = "lumen-text-fit";
-        span.style.letterSpacing = `${spacing.toFixed(4)}em`;
-        span.textContent = text;
-        fragment.append(span);
-        fitted = true;
+        div.createSpan({ cls: "lumen-text-fit", text }).setCssProps({ "--lumen-text-fit-spacing": `${spacing.toFixed(4)}em` });
       }
-      if (fitted) div.replaceChildren(fragment);
     }
   }
 

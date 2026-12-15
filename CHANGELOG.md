@@ -2,6 +2,10 @@
 
 All notable changes to Lumen PDF Annotator are documented here.
 
+## 1.0.39 — 2026-12-15
+
+- Build the word-aligned selection text with Obsidian's element helpers and a stylesheet variable instead of raw DOM calls and inline letter-spacing, resolving the `prefer-create-el` source warning. Selection, highlights, search and extension behave exactly as in 1.0.38.
+
 ## 1.0.38 — 2026-12-15
 
 - Decide what to draw while scrolling from how long each page actually takes to render, instead of fixed delays. Typical pages are drawn at full detail during the scroll itself, so fast flings no longer leave blank pages and pages are sharp as soon as scrolling stops; very expensive pages still fall back to quick previews. Works the same on desktop and mobile.

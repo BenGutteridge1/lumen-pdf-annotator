@@ -1,6 +1,6 @@
 {
   "name": "lumen-pdf-annotator",
-  "version": "1.0.38",
+  "version": "1.0.39",
   "private": true,
   "description": "Clean implementation of a performance-first PDF annotator for Obsidian.",
   "repository": {

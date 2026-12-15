@@ -166,6 +166,7 @@
 .lumen-text-layer span.lumen-text-fit {
   position: static;
   transform: none;
+  letter-spacing: var(--lumen-text-fit-spacing, 0);
 }
 .lumen-text-layer ::selection {
   background: color-mix(in srgb, var(--interactive-accent) 35%, transparent);
